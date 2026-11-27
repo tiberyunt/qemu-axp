@@ -1,0 +1,49 @@
+{
+  "files": {
+    "target/alpha/cpu.c": {
+      "before": "c7882970843a58b23e56ea798e0cf3e8983e683106a587efdf96b7490346747d",
+      "after": "8397260ce1fec24bbbd36eb48b18d89e323f46c0943abf8d2cfb29b576d7317b"
+    },
+    "target/alpha/cpu.h": {
+      "before": "9416f70aa6ea0888f2dbea2fd78b63962496fa19b78dc8a5ce59c4432d87c73f",
+      "after": "f47ddcef599add98bb11a8496c74b62cfccaec61fa83900850dff14f7cbdfa1e"
+    },
+    "target/alpha/cpu-param.h": {
+      "before": "28fd9d77d58d667816e39e6889b983b0c12fe7d5f26799ff2dc2a9ba6b40f86b",
+      "after": "d0637497037df764d655cb919dca167e49c6332ee0c3a8f551bf5410fc3cf14b"
+    },
+    "target/alpha/helper.c": {
+      "before": "572ae910869ccc2cef0f1cc7078bea69c1e106aefad5299d62e197cf6f49abe6",
+      "after": "f320d2a4bab7ec3d726b0914ba31336f4ba5644d87763c43fae4629fd439ae93"
+    },
+    "target/alpha/helper.h": {
+      "before": "f5e9062037dd8d599565cdadb3fe552b648d07d8bfe775faa001c87761bd3839",
+      "after": "74bec4877d6b49f2a476c7dc40c5114a111dfc0a1cf5d9bc9214a3199a523e51"
+    },
+    "target/alpha/translate.c": {
+      "before": "04700746df754af9f231c018352f460ca80a6340a7ed96c7b9ca0465ab2c7b02",
+      "after": "9db1066e9e5a020a79d3bb7bd057831ed80475080e2af50136d3471e87f6b4e5"
+    },
+    "target/alpha/meson.build": {
+      "before": "a6b6be71f2dad4a2c25af5ba4cb2af23a97d9b97c09a21be4d49e1e6a338ab0a",
+      "after": "21ac5805a2bca0353470875f8f1fea1f8593a87316df9aff15f12069e7dcfcdd"
+    },
+    "hw/alpha/Kconfig": {
+      "before": "a152c9666182f36983feaedc40d5a84b6ecb2b930448435acb501254011a72f2",
+      "after": "af03b775cafa344ffec25a5398be7b96cccbf4509c56f2bb585e95f8379a1c75"
+    },
+    "hw/alpha/meson.build": {
+      "before": "bf02d8d7b92ca0d7a315a66e9c26a24c2abef679fe211ae8cded0a6f372df88d",
+      "after": "9fa7d9165f566a6eada13504945022005531dba15ff8d0f3355ace23ed428c3d"
+    },
+    "hw/alpha/dp264.c": {
+      "before": "256ca5413018b03a41f81109f534ed47b5a2e595dfa555ccc94038b0e5552f25",
+      "after": "ea2536a0b4daeb55fcad88c644b0e476bef8ca4ba0f31197ef2557685699689d"
+    },
+    "configs/targets/alpha-softmmu.mak": {
+      "before": "765b8909c49620a8d8c46f53d4089dd7b635b7412928e68675872faefbf6ef5d",
+      "after": "4588650534a0ed275fae69e6930ac64337e84798e41a7fcceebe11bc1c94cb87"
+    }
+  },
+  "patch_sha256": "a8cf73b31967c8ad0fb07531336903259d33d78ae3f979b5cd9d540065e9e577"
+}
