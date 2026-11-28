@@ -13,6 +13,14 @@ toolchain:
 kotl-payload:
 	$(MAKE) -C qemu/payload CROSS="$(CROSS)"
 run-kotl: qemu-kotl kotl-payload
-	build/qemu-kotl/qemu-system-alpha -M kotl-ev9 -m 128M -smp 8,sockets=1,cores=4,threads=2 -nographic -nic none -bios build/kotl-payload/native-test.bin
+	build/qemu-kotl/qemu-system-alpha -M kotl-ev9,part=z1-lite -m 128M -smp 8,sockets=1,cores=4,threads=2 -nographic -nic none -bios build/kotl-payload/native-test.bin
 test-kotl: qemu-kotl kotl-payload
 	$(PYTHON) -u tests/kotl.py
+
+.PHONY: test-architecture
+test-architecture: qemu-kotl
+	$(PYTHON) -u tests/architecture.py
+
+.PHONY: test-pal-image
+test-pal-image: qemu-kotl
+	$(PYTHON) -u tests/pal-image.py

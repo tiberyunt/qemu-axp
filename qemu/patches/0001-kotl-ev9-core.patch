@@ -1,6 +1,19 @@
 --- a/target/alpha/cpu.c
 +++ b/target/alpha/cpu.c
-@@ -199,6 +199,11 @@
+@@ -93,6 +93,12 @@
+ }
+ #endif /* !CONFIG_USER_ONLY */
+ 
++#ifndef CONFIG_USER_ONLY
++static vaddr alpha_pointer_wrap(CPUState *cs, int idx, vaddr res, vaddr base)
++{
++    return res; /* EV9 splits misaligned accesses across 4 KB TCG pages. */
++}
++#endif
+ static int alpha_cpu_mmu_index(CPUState *cs, bool ifetch)
+ {
+     return alpha_env_mmu_index(cpu_env(cs));
+@@ -199,6 +205,11 @@
  static void ev67_cpu_initfn(Object *obj)
  {
      cpu_env(CPU(obj))->amask |= AMASK_CIX | AMASK_PREFETCH;
@@ -12,7 +25,16 @@
  }
  
  static void alpha_cpu_initfn(Object *obj)
-@@ -323,6 +328,7 @@
+@@ -261,7 +272,7 @@
+     .record_sigbus = alpha_cpu_record_sigbus,
+ #else
+     .tlb_fill = alpha_cpu_tlb_fill,
+-    .pointer_wrap = cpu_pointer_wrap_notreached,
++    .pointer_wrap = alpha_pointer_wrap,
+     .cpu_exec_interrupt = alpha_cpu_exec_interrupt,
+     .cpu_exec_halt = alpha_cpu_has_work,
+     .cpu_exec_reset = cpu_reset,
+@@ -323,6 +334,7 @@
      DEFINE_ALPHA_CPU_TYPE(TYPE_ALPHA_CPU, "ev6", ev6_cpu_initfn),
      DEFINE_ALPHA_CPU_TYPE(ALPHA_CPU_TYPE_NAME("ev6"), "ev67", ev67_cpu_initfn),
      DEFINE_ALPHA_CPU_TYPE(ALPHA_CPU_TYPE_NAME("ev67"), "ev68", NULL),
@@ -22,17 +44,35 @@
  DEFINE_TYPES(alpha_cpu_type_infos)
 --- a/target/alpha/cpu.h
 +++ b/target/alpha/cpu.h
-@@ -249,6 +249,10 @@
+@@ -249,6 +249,15 @@
      uint32_t features;
      uint32_t amask;
      int implver;
 +    bool ev9;
 +#ifndef CONFIG_USER_ONLY
-+    uint64_t ev9_csr[14];
++    uint64_t ev9_pr[0x148];
++    uint64_t ev9_instret;
++    unsigned ev9_level, ev9_part, ev9_threads;
++    bool ev9_priv_fault;
++    void (*ev9_pma_changed)(void *opaque);
++    void *ev9_pma_opaque;
 +#endif
  } CPUAlphaState;
  
  /**
+@@ -386,6 +395,12 @@
+ 
+ static inline int alpha_env_mmu_index(CPUAlphaState *env)
+ {
++#ifndef CONFIG_USER_ONLY
++    if (env->ev9) {
++        return env->ev9_level == 3 ? MMU_PHYS_IDX :
++               env->ev9_level == 0 ? MMU_USER_IDX : MMU_KERNEL_IDX;
++    }
++#endif
+     int ret = env->flags & ENV_FLAG_PS_USER ? MMU_USER_IDX : MMU_KERNEL_IDX;
+     if (env->flags & ENV_FLAG_PAL_MODE) {
+         ret = MMU_KERNEL_IDX;
 --- a/target/alpha/cpu-param.h
 +++ b/target/alpha/cpu-param.h
 @@ -9,7 +9,7 @@
@@ -65,6 +105,15 @@
  #include "exec/cputlb.h"
  #include "exec/page-protection.h"
  #include "exec/target_page.h"
+@@ -101,7 +102,7 @@
+ static uint64_t *cpu_alpha_addr_gr(CPUAlphaState *env, unsigned reg)
+ {
+ #ifndef CONFIG_USER_ONLY
+-    if (env->flags & ENV_FLAG_PAL_MODE) {
++    if (!env->ev9 && (env->flags & ENV_FLAG_PAL_MODE)) {
+         if (reg >= 8 && reg <= 14) {
+             return &env->shadow[reg - 8];
+         } else if (reg == 25) {
 @@ -176,6 +177,10 @@
      int prot = 0;
      int ret = MM_K_ACV;
@@ -136,46 +185,55 @@
  
      if (qemu_loglevel_mask(CPU_LOG_INT)) {
          static int count;
-@@ -438,6 +448,15 @@
+@@ -438,6 +448,7 @@
      CPUAlphaState *env = cpu_env(cs);
      int idx = -1;
  
-+    if (env->ev9) {
-+        if ((env->ev9_csr[0] & EV9_STATUS_IE) && (interrupt_request & CPU_INTERRUPT_HARD)) {
-+            cs->exception_index = EXCP_DEV_INTERRUPT;
-+            env->error_code = 0;
-+            ev9_interrupt(cs);
-+            return true;
-+        }
-+        return false;
-+    }
++    if (env->ev9) return ev9_exec_interrupt(cs, interrupt_request);
      /* We never take interrupts while in PALmode.  */
      if (env->flags & ENV_FLAG_PAL_MODE) {
          return false;
+@@ -531,8 +542,8 @@
+     env->error_code = error;
+     if (retaddr) {
+         cpu_restore_state(cs, retaddr);
+-        /* Floating-point exceptions (our only users) point to the next PC.  */
+-        env->pc += 4;
++        /* Classic Alpha reports the next PC; EV9 exceptions are precise. */
++        if (!env->ev9) env->pc += 4;
+     }
+     cpu_loop_exit(cs);
+ }
 --- a/target/alpha/helper.h
 +++ b/target/alpha/helper.h
-@@ -88,6 +88,10 @@
+@@ -88,6 +88,15 @@
  DEF_HELPER_FLAGS_2(ieee_input_s, TCG_CALL_NO_WG, void, env, i64)
  
  #if !defined (CONFIG_USER_ONLY)
 +DEF_HELPER_2(ev9_read, i64, env, i32)
 +DEF_HELPER_3(ev9_write, void, env, i32, i64)
 +DEF_HELPER_1(ev9_eret, void, env)
-+DEF_HELPER_1(ev9_wfi, void, env)
++DEF_HELPER_3(ev9_amo_check, void, env, i64, i32)
++DEF_HELPER_3(ev9_cache, void, env, i64, i32)
++DEF_HELPER_FLAGS_1(ev9_bitrev, TCG_CALL_NO_RWG_SE, i64, i64)
++DEF_HELPER_3(ev9_pld, i64, env, i64, i32)
++DEF_HELPER_4(ev9_pst, void, env, i64, i64, i32)
++DEF_HELPER_2(ev9_privilege, void, env, i32)
  DEF_HELPER_FLAGS_1(tbia, TCG_CALL_NO_RWG, void, env)
  DEF_HELPER_FLAGS_2(tbis, TCG_CALL_NO_RWG, void, env, i64)
  DEF_HELPER_FLAGS_1(tb_flush, TCG_CALL_NO_RWG, void, env)
 --- a/target/alpha/translate.c
 +++ b/target/alpha/translate.c
-@@ -60,6 +60,7 @@
+@@ -60,6 +60,8 @@
      /* implver and amask values for this CPU.  */
      int implver;
      int amask;
-+    bool ev9;
++    bool ev9, ev9_hide, ev9_fastpal;
++    uint32_t ev9_insn;
  
      /* Current rounding mode for this TB.  */
      int tb_rm;
-@@ -77,7 +78,7 @@
+@@ -77,7 +79,7 @@
  #ifdef CONFIG_USER_ONLY
  #define UNALIGN(C)  (C)->unalign
  #else
@@ -184,7 +242,32 @@
  #endif
  
  /* Target-specific return values from translate_one, indicating the
-@@ -1396,16 +1397,80 @@
+@@ -276,14 +278,14 @@
+ 
+ static DisasJumpType gen_excp(DisasContext *ctx, int exception, int error_code)
+ {
+-    gen_pc_disp(ctx, cpu_pc, 0);
++    gen_pc_disp(ctx, cpu_pc, ctx->ev9 ? -4 : 0);
+     gen_excp_1(exception, error_code);
+     return DISAS_NORETURN;
+ }
+ 
+ static inline DisasJumpType gen_invalid(DisasContext *ctx)
+ {
+-    return gen_excp(ctx, EXCP_OPCDEC, 0);
++    return gen_excp(ctx, EXCP_OPCDEC, ctx->ev9 ? ctx->ev9_insn : 0);
+ }
+ 
+ static void gen_ldf(DisasContext *ctx, TCGv dest, TCGv addr)
+@@ -1374,6 +1376,7 @@
+     TCGv_i32 t32;
+     DisasJumpType ret;
+ 
++    ctx->ev9_insn = insn;
+     /* Decode all instruction fields */
+     opc = extract32(insn, 26, 6);
+     ra = extract32(insn, 21, 5);
+@@ -1396,31 +1399,94 @@
      }
  
      ret = DISAS_NEXT;
@@ -194,80 +277,131 @@
 +    }
      switch (opc) {
      case 0x00:
-         /* CALL_PAL */
+-        /* CALL_PAL */
 +#ifndef CONFIG_USER_ONLY
 +        if (ctx->ev9) {
-+            if ((insn & 0x03ffffff) == 0x86) {
++            unsigned pal = insn & 0x03ffffff;
++            if (!((pal < 0x40) || (pal >= 0x80 && pal < 0xc0))) goto invalid_opc;
++            if (pal < 0x40 && ctx->mem_idx == MMU_USER_IDX) {
++                gen_helper_ev9_privilege(tcg_env, tcg_constant_i32(insn));
++                ret = DISAS_NORETURN;
++            } else if (ctx->ev9_fastpal && pal == 0x86) {
 +                tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
++            } else if (ctx->ev9_fastpal && pal == 0x9e) {
++                tcg_gen_ld_i64(dest_gpr(ctx, 0), tcg_env, offsetof(CPUAlphaState, unique));
++            } else if (ctx->ev9_fastpal && pal == 0x9f) {
++                tcg_gen_st_i64(load_gpr(ctx, 16), tcg_env, offsetof(CPUAlphaState, unique));
 +            } else {
-+                ret = gen_excp(ctx, EXCP_CALL_PAL, insn & 0x03ffffff);
++                ret = gen_excp(ctx, EXCP_CALL_PAL, pal);
 +            }
 +            break;
 +        }
 +#endif
          ret = gen_call_pal(ctx, insn & 0x03ffffff);
          break;
-     case 0x01:
+-    case 0x01:
 -        /* OPC01 */
+-        goto invalid_opc;
+-    case 0x02:
+-        /* OPC02 */
+-        goto invalid_opc;
+-    case 0x03:
+-        /* OPC03 */
++    case 0x01: case 0x02: case 0x03: case 0x06: case 0x07:
+         goto invalid_opc;
+     case 0x04:
+-        /* OPC04 */
 +#ifndef CONFIG_USER_ONLY
-+        if (ctx->ev9) {
-+            switch (insn & 0x03ffffff) {
-+            case 0:
-+                gen_helper_ev9_eret(tcg_env);
-+                ret = DISAS_PC_UPDATED_NOCHAIN;
++        if (ctx->ev9 && !ctx->ev9_hide) {
++            unsigned op = (insn >> 8) & 15, width = (insn >> 7) & 1;
++            if ((insn & 0xf000) || op > 10 || (op == 10 && ((ra & 1) || (rc & 1)))) goto invalid_opc;
++            MemOp mop = (width ? MO_LEUQ : MO_LESL) | MO_ALIGN;
++            va = load_gpr(ctx, ra); vb = load_gpr(ctx, rb); vc = dest_gpr(ctx, rc);
++            gen_helper_ev9_amo_check(tcg_env, vb, tcg_constant_i32(op == 10 ? 16 : width ? 8 : 4));
++            /* Stronger ordering is a valid functional implementation of aq/rl. */
++            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
++            if (op == 10) {
++                if ((ra & 1) || (rc & 1)) goto invalid_opc;
++                TCGv_i128 cmp = tcg_temp_new_i128(), val = tcg_temp_new_i128();
++                tcg_gen_concat_i64_i128(cmp, va, load_gpr(ctx, ra + 1));
++                tcg_gen_concat_i64_i128(val, load_gpr(ctx, rc), load_gpr(ctx, rc + 1));
++                tcg_gen_atomic_cmpxchg_i128(cmp, vb, cmp, val, ctx->mem_idx, MO_LE | MO_128 | MO_ALIGN_16);
++                tcg_gen_extr_i128_i64(dest_gpr(ctx, rc), dest_gpr(ctx, rc + 1), cmp);
++            } else switch (op) {
++                case 0: tcg_gen_atomic_xchg_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 1: tcg_gen_atomic_fetch_add_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 2: tcg_gen_atomic_fetch_and_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 3: tcg_gen_atomic_fetch_or_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 4: tcg_gen_atomic_fetch_xor_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 5: tcg_gen_atomic_fetch_smin_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 6: tcg_gen_atomic_fetch_smax_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 7: tcg_gen_atomic_fetch_umin_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 8: tcg_gen_atomic_fetch_umax_i64(vc,vb,va,ctx->mem_idx,mop); break;
++                case 9: tcg_gen_atomic_cmpxchg_i64(vc,vb,va,load_gpr(ctx,rc),ctx->mem_idx,mop); break;
++            }
++            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
++            break;
++        }
++#endif
+         goto invalid_opc;
+     case 0x05:
+-        /* OPC05 */
+-        goto invalid_opc;
+-    case 0x06:
+-        /* OPC06 */
+-        goto invalid_opc;
+-    case 0x07:
+-        /* OPC07 */
++#ifndef CONFIG_USER_ONLY
++        if (ctx->ev9 && !ctx->ev9_hide) {
++            if (!real_islit && (insn & 0xe000)) goto invalid_opc;
++            va=load_gpr(ctx,ra); vb=islit ? tcg_constant_i64(lit) : load_gpr(ctx,rb); vc=dest_gpr(ctx,rc);
++            switch (fn7) {
++            case 0: case 1:
++                tmp=tcg_temp_new();tcg_gen_andi_i64(tmp,vb,63);
++                if (fn7) tcg_gen_rotl_i64(vc,va,tmp); else tcg_gen_rotr_i64(vc,va,tmp);
 +                break;
-+            case 1:
-+                gen_pc_disp(ctx, cpu_pc, 0);
-+                gen_helper_ev9_wfi(tcg_env);
-+                ret = DISAS_NORETURN;
-+                break;
-+            case 2:
-+                ret = gen_excp(ctx, EXCP_CALL_PAL, 0x100);
-+                break;
++            case 2: case 3: {
++                TCGv_i32 v=tcg_temp_new_i32(), n=tcg_temp_new_i32();
++                tcg_gen_extrl_i64_i32(v,va);tcg_gen_extrl_i64_i32(n,vb);tcg_gen_andi_i32(n,n,31);
++                if (fn7==3) tcg_gen_rotl_i32(v,v,n); else tcg_gen_rotr_i32(v,v,n);
++                tcg_gen_ext_i32_i64(vc,v);break;
++            }
++            case 0x10: tcg_gen_bswap64_i64(vc,va);break;
++            case 0x11: tcg_gen_bswap32_i64(vc,va,TCG_BSWAP_OS);break;
++            case 0x12: tcg_gen_bswap16_i64(vc,va,TCG_BSWAP_OZ);break;
++            case 0x13: gen_helper_ev9_bitrev(vc,va);break;
 +            default: goto invalid_opc;
 +            }
 +            break;
 +        }
 +#endif
          goto invalid_opc;
-     case 0x02:
--        /* OPC02 */
-+#ifndef CONFIG_USER_ONLY
-+        if (ctx->ev9) {
-+            MemOp mop = (fn7 & 0x10) ? MO_LESL | MO_ALIGN : MO_LEUQ | MO_ALIGN;
-+            if (insn & 0xc000) { goto invalid_opc; }
-+            va = load_gpr(ctx, ra);
-+            vb = load_gpr(ctx, rb);
-+            vc = dest_gpr(ctx, rc);
-+            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
-+            if (fn7 == 0x20) {
-+                if ((ra & 1) || (rc & 1) || ra > 28 || rc > 28) { goto invalid_opc; }
-+                TCGv_i128 cmp = tcg_temp_new_i128();
-+                TCGv_i128 val = tcg_temp_new_i128();
-+                tcg_gen_concat_i64_i128(cmp, load_gpr(ctx, rc), load_gpr(ctx, rc + 1));
-+                tcg_gen_concat_i64_i128(val, va, load_gpr(ctx, ra + 1));
-+                tcg_gen_atomic_cmpxchg_i128(cmp, vb, cmp, val, ctx->mem_idx, MO_LE | MO_128 | MO_ALIGN_16);
-+                tcg_gen_extr_i128_i64(dest_gpr(ctx, rc), dest_gpr(ctx, rc + 1), cmp);
-+            } else {
-+                if (fn7 & ~0x1f) { goto invalid_opc; }
-+                switch (fn7 & 15) {
-+                case 0: tcg_gen_atomic_fetch_add_i64(vc, vb, va, ctx->mem_idx, mop); break;
-+                case 1: tcg_gen_atomic_xchg_i64(vc, vb, va, ctx->mem_idx, mop); break;
-+                case 2: tcg_gen_atomic_fetch_and_i64(vc, vb, va, ctx->mem_idx, mop); break;
-+                case 3: tcg_gen_atomic_fetch_or_i64(vc, vb, va, ctx->mem_idx, mop); break;
-+                case 4: tcg_gen_atomic_fetch_xor_i64(vc, vb, va, ctx->mem_idx, mop); break;
-+                case 5: tcg_gen_atomic_cmpxchg_i64(vc, vb, load_gpr(ctx, rc), va, ctx->mem_idx, mop); break;
-+                default: goto invalid_opc;
-+                }
-+            }
+ 
+     case 0x09:
+@@ -2304,6 +2370,21 @@
+             /* WMB */
+             tcg_gen_mb(TCG_MO_ST_ST | TCG_BAR_SC);
+             break;
++        case 0x4800: case 0x5000: case 0x5400:
++            if (!ctx->ev9 || ctx->ev9_hide) goto invalid_opc;
 +            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
 +            break;
-+        }
++        case 0x6000: case 0x6400: case 0x6800: case 0x6c00:
++#ifndef CONFIG_USER_ONLY
++
++
++            if (!ctx->ev9 || ctx->ev9_hide) goto invalid_opc;
++            gen_helper_ev9_cache(tcg_env, load_gpr(ctx,rb), tcg_constant_i32(insn & 0xffff));
++            tcg_gen_mb(TCG_MO_ALL | TCG_BAR_SC);
++            break;
++#else
++            goto invalid_opc;
 +#endif
-         goto invalid_opc;
-     case 0x03:
-         /* OPC03 */
-@@ -2345,8 +2410,15 @@
+         case 0x8000:
+             /* FETCH */
+             /* No-op */
+@@ -2345,8 +2426,15 @@
          break;
  
      case 0x19:
@@ -284,7 +418,21 @@
          REQUIRE_TB_FLAG(ENV_FLAG_PAL_MODE);
          va = dest_gpr(ctx, ra);
          ret = gen_mfpr(ctx, va, insn & 0xffff);
-@@ -2599,8 +2671,16 @@
+@@ -2373,6 +2461,13 @@
+     case 0x1B:
+         /* HW_LD (PALcode) */
+ #ifndef CONFIG_USER_ONLY
++        if (ctx->ev9) {
++            unsigned mode=(insn>>12)&15;
++            if (mode!=0 && mode!=1 && mode!=8 && mode!=9) goto invalid_opc;
++            tmp=tcg_temp_new();tcg_gen_addi_i64(tmp,load_gpr(ctx,rb),disp12);
++            gen_helper_ev9_pld(dest_gpr(ctx,ra),tcg_env,tmp,tcg_constant_i32(mode));
++            break;
++        }
+         REQUIRE_TB_FLAG(ENV_FLAG_PAL_MODE);
+         {
+             TCGv addr = tcg_temp_new();
+@@ -2599,8 +2694,16 @@
          break;
  
      case 0x1D:
@@ -302,14 +450,75 @@
          REQUIRE_TB_FLAG(ENV_FLAG_PAL_MODE);
          vb = load_gpr(ctx, rb);
          ret = gen_mtpr(ctx, vb, insn & 0xffff);
-@@ -2869,6 +2949,7 @@
+@@ -2612,6 +2715,12 @@
+     case 0x1E:
+         /* HW_RET (PALcode) */
+ #ifndef CONFIG_USER_ONLY
++        if (ctx->ev9) {
++            if (insn & 0x03ffffff) goto invalid_opc;
++            gen_helper_ev9_eret(tcg_env);
++            ret = DISAS_PC_UPDATED_NOCHAIN;
++            break;
++        }
+         REQUIRE_TB_FLAG(ENV_FLAG_PAL_MODE);
+         if (rb == 31) {
+             /* Pre-EV6 CPUs interpreted this as HW_REI, loading the return
+@@ -2638,6 +2747,14 @@
+     case 0x1F:
+         /* HW_ST (PALcode) */
+ #ifndef CONFIG_USER_ONLY
++        if (ctx->ev9) {
++            unsigned mode=(insn>>12)&15;
++            if (mode!=0 && mode!=1 && mode!=8 && mode!=9) goto invalid_opc;
++            tmp=tcg_temp_new();tcg_gen_addi_i64(tmp,load_gpr(ctx,rb),disp12);
++            gen_helper_ev9_pst(tcg_env,tmp,load_gpr(ctx,ra),tcg_constant_i32(mode));
++            break;
++        }
++
+         REQUIRE_TB_FLAG(ENV_FLAG_PAL_MODE);
+         {
+             switch ((insn >> 12) & 0xF) {
+@@ -2869,13 +2986,24 @@
      ctx->pcrel = ctx->base.tb->cflags & CF_PCREL;
      ctx->implver = env->implver;
      ctx->amask = env->amask;
 +    ctx->ev9 = env->ev9;
++    ctx->ev9_hide = false;
++    ctx->ev9_fastpal = false;
++#ifndef CONFIG_USER_ONLY
++    if (env->ev9) {
++        ctx->ev9_hide = env->ev9_pr[0x108] == 2 && env->ev9_level != 3;
++        ctx->ev9_fastpal = env->ev9_pr[0x108] && (env->ev9_pr[0x10f] & 1);
++        ctx->implver = ctx->ev9_hide ? 3 : 9;
++        ctx->amask = ctx->ev9_hide ? 0x107 : 0x3f0307;
++    }
++#endif
  
  #ifdef CONFIG_USER_ONLY
      ctx->ir = cpu_std_ir;
+     ctx->unalign = (ctx->tbflags & TB_FLAG_UNALIGN ? MO_UNALN : MO_ALIGN);
+ #else
+     ctx->palbr = env->palbr;
+-    ctx->ir = (ctx->tbflags & ENV_FLAG_PAL_MODE ? cpu_pal_ir : cpu_std_ir);
++    ctx->ir = (!ctx->ev9 && (ctx->tbflags & ENV_FLAG_PAL_MODE) ? cpu_pal_ir : cpu_std_ir);
+ #endif
+ 
+     /* ??? Every TB begins with unset rounding mode, to be initialized on
+@@ -2919,6 +3047,14 @@
+ 
+     ctx->base.pc_next += 4;
+     ctx->base.is_jmp = translate_one(ctx, insn);
++#ifndef CONFIG_USER_ONLY
++    if (ctx->ev9 && ctx->base.is_jmp != DISAS_NORETURN) {
++        TCGv_i64 count=tcg_temp_new_i64();
++        tcg_gen_ld_i64(count,tcg_env,offsetof(CPUAlphaState,ev9_instret));
++        tcg_gen_addi_i64(count,count,1);
++        tcg_gen_st_i64(count,tcg_env,offsetof(CPUAlphaState,ev9_instret));
++    }
++#endif
+ 
+     free_context_temps(ctx);
+ }
 --- a/target/alpha/meson.build
 +++ b/target/alpha/meson.build
 @@ -15,6 +15,7 @@
@@ -322,7 +531,7 @@
  target_arch += {'alpha': alpha_ss}
 --- a/hw/alpha/Kconfig
 +++ b/hw/alpha/Kconfig
-@@ -11,3 +11,13 @@
+@@ -11,3 +11,15 @@
      select PCI
      select PCKBD
      select SMC37C669
@@ -333,6 +542,8 @@
 +    depends on ALPHA
 +    imply PCI_DEVICES
 +    imply TEST_DEVICES
++    imply EDU
++    select MSI_NONBROKEN
 +    select PCI_EXPRESS_GENERIC_BRIDGE
 +    select SERIAL_MM
 +    select DEVICE_TREE
@@ -366,3 +577,37 @@
  TARGET_XML_FILES= gdb-xml/alpha-core.xml
 +
 +TARGET_NEED_FDT=y
+--- a/target/alpha/mem_helper.c
++++ b/target/alpha/mem_helper.c
+@@ -65,8 +65,10 @@
+     CPUAlphaState *env = cpu_env(cs);
+ 
+     env->trap_arg0 = addr;
+-    env->trap_arg1 = access_type == MMU_DATA_STORE ? 1 : 0;
+-    cs->exception_index = EXCP_MCHK;
++    env->trap_arg1 = env->ev9 ? (access_type == MMU_INST_FETCH ? 2 :
++                       access_type == MMU_DATA_STORE ? 6 : 4) :
++                       (access_type == MMU_DATA_STORE ? 1 : 0);
++    cs->exception_index = env->ev9 ? EXCP_MMFAULT : EXCP_MCHK;
+     env->error_code = 0;
+     cpu_loop_exit_restore(cs, retaddr);
+ }
+--- a/target/alpha/clk_helper.c
++++ b/target/alpha/clk_helper.c
+@@ -10,10 +10,16 @@
+ #include "qemu/timer.h"
+ #include "exec/helper-proto.h"
+ #include "cpu.h"
++#include "qemu/host-utils.h"
+ 
+ uint64_t helper_load_pcc(CPUAlphaState *env)
+ {
+ #ifndef CONFIG_USER_ONLY
++    if (env->ev9) {
++        uint64_t hz = env->ev9_part == 1 ? 100000000 : 2500000000ULL;
++        return ((uint64_t)env->pcc_ofs << 32) |
++            (uint32_t)muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), hz, NANOSECONDS_PER_SECOND);
++    }
+     /*
+      * In system mode we have access to a decent high-resolution clock.
+      * In order to make OS-level time accounting work with the RPCC,

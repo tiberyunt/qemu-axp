@@ -5,6 +5,8 @@
 #include "qemu/osdep.h"
 #include "qemu/host-utils.h"
 #include "exec/cpu-interrupt.h"
+#include "exec/cputlb.h"
+#include "exec/tb-flush.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/bswap.h"
@@ -21,6 +23,7 @@
 #include "ui/input.h"
 #include "hw/pci-host/gpex.h"
 #include "hw/pci/pci.h"
+#include "hw/pci/msi.h"
 #include "hw/pci/pci_bus.h"
 #include "hw/core/cpu.h"
 #include "system/address-spaces.h"
@@ -33,7 +36,7 @@
 
 #define TYPE_KOTL_MACHINE MACHINE_TYPE_NAME("kotl-ev9")
 OBJECT_DECLARE_SIMPLE_TYPE(KotlState, KOTL_MACHINE)
-#define MAX_HARTS 8
+#define MAX_HARTS 16
 #define SOURCES 1024
 #define WORDS (SOURCES / 64)
 #define FLASH_BASE 0
@@ -50,6 +53,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KotlState, KOTL_MACHINE)
 #define MMIO32_BASE 0x80000000ULL
 #define DRAM_BASE 0x100000000ULL
 #define MMIO64_BASE 0x10000000000ULL
+#define MSI_IOVA 0x03f00000ULL
 #define DTB_BASE 0x01100000ULL
 
 typedef struct KotlHart {
@@ -65,6 +69,9 @@ typedef struct KotlHart {
 struct KotlState {
     MachineState parent;
     char *firmware_args;
+    char *part, *model, *pal_image;
+    uint64_t pal_base,pal_size,pal_info,pal_data,pal_data_size,pal_reserve;
+    bool topology_locked;
     char *settings_file;
     char *variables_file;
     uint8_t variables[65536], variables_staging[65536];
@@ -84,10 +91,13 @@ struct KotlState {
     uint64_t entry;
     uint64_t iommu_control, context_base, fault_address, fault_info;
     uint64_t fault_count;
+    uint64_t fq_base, fq_size, fq_head, fq_tail, fq_overflow;
+    uint64_t iq_base, iq_size, iq_head, iq_tail, iq_status, iq_completed;
     PCIBus *pci;
     GHashTable *dma_spaces;
     Error *migration_blocker;
 };
+#include "kotl-pal-loader.h"
 static uint64_t ticks(void)
 {
     return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), EV9_TIMER_HZ, NANOSECONDS_PER_SECOND);
@@ -309,8 +319,10 @@ static uint64_t sys_read(void *opaque, hwaddr a, unsigned size)
         return DRAM_BASE;
     case 48:
         return MACHINE(s)->ram_size;
+    case 96:
+        return s->model && !strcmp(s->model,"full-pal") ? 2 : 1;
     case 56:
-        return 0x1f; /* native, KAIA, KTIMER, PCIe, translating IOMMU */
+        return 0x1f; /* PAL transport, KAIA, KTIMER, PCIe, translating IOMMU */
     default:
         return 0;
     }
@@ -318,6 +330,12 @@ static uint64_t sys_read(void *opaque, hwaddr a, unsigned size)
 static void sys_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
     KotlState *s = opaque;
+    if(a==0x6000 && size==8) {
+        if(!current_cpu || cpu_env(current_cpu)->ev9_level!=3)return;
+        if(v==1)tlb_flush_all_cpus_synced(current_cpu);
+        if(v==2)tb_flush(current_cpu);
+        return;
+    }
     if (a == 0x5000 && size == 8) {
         int64_t seconds = (int64_t)v;
         s->rtc_status = seconds < -2208988800LL || seconds > 253402300799LL;
@@ -388,8 +406,13 @@ static void sys_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
                    ((h->start < FLASH_SIZE) ||
                     (h->start >= DRAM_BASE && h->start < DRAM_BASE + MACHINE(s)->ram_size)) &&
                    !(h->start & 3)) {
+            if (!current_cpu || cpu_env(current_cpu)->ev9_level != 3) return;
+            CPUAlphaState *caller = cpu_env(current_cpu);
+            if (caller->ev9_pr[EV9_FMODEL] == 2 && id % MACHINE(s)->smp.threads) return;
             ev9_reset_cpu(h->cpu, h->start, DTB_BASE);
-            h->cpu->env.ir[18] = h->argument;
+            ev9_init_pma(h->cpu, MACHINE(s)->ram_size);
+            ev9_start_hart(h->cpu, caller);
+            if (!caller->ev9_pr[EV9_FMODEL]) h->cpu->env.ir[18] = h->argument;
             h->started = true;
             CPU(h->cpu)->halted = false;
             qemu_cpu_kick(CPU(h->cpu));
@@ -457,7 +480,7 @@ static void kaia_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         if (off == 0x40 && v > 0 && v < SOURCES) {
             pending(h, v, true);
         } else if (off == 0x48 && v > 0 && v < SOURCES) {
-            pending(h, v, false);
+            pending(h, v, s->levels[v] && !s->edge[v] && s->routes[v] == id);
         } else if (off >= 0x200 && off < 0x280) {
             h->enabled[(off - 0x200) / 8] = v;
             h->enabled[0] &= ~1ULL;
@@ -495,19 +518,19 @@ static void kaia_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 static void kotl_timer_expired(void *opaque)
 {
     KotlHart *h = opaque;
-    pending(h, 2, true);
+    cpu_interrupt(CPU(h->cpu), CPU_INTERRUPT_TIMER);
 }
 static void set_compare(KotlHart *h, uint64_t value)
 {
     h->compare = value;
     timer_del(h->timer);
-    pending(h, 2, false);
+    cpu_reset_interrupt(CPU(h->cpu), CPU_INTERRUPT_TIMER);
     if (value == UINT64_MAX) {
         return;
     }
     uint64_t now = ticks();
     if (value <= now) {
-        pending(h, 2, true);
+        cpu_interrupt(CPU(h->cpu), CPU_INTERRUPT_TIMER);
         return;
     }
     uint64_t delay = muldiv64(value - now, NANOSECONDS_PER_SECOND, EV9_TIMER_HZ);
@@ -538,26 +561,117 @@ static void timer_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         set_compare(&s->harts[(a - 0x100) / 8], v);
     }
     if (a >= 0x1000 && a < 0x1000 + MACHINE(s)->smp.cpus * 8) {
-        pending(&s->harts[(a - 0x1000) / 8], 3, v & 1);
+        CPUState *cpu = CPU(s->harts[(a - 0x1000) / 8].cpu);
+        if (v & 1) cpu_interrupt(cpu, CPU_INTERRUPT_SMP);
+        else cpu_reset_interrupt(cpu, CPU_INTERRUPT_SMP);
     }
 }
 
-/* Each requester has an IOMMU address space, with native 16 KiB page tables.
- * Interrupt remapping is not implemented; DMA into MMIO (including MSI files)
- * is denied rather than exposing unrestricted interrupt injection.
+/* Per-requester native/legacy translation and a private remapped MSI page.
+ * All other DMA into MMIO or retained PAL regions is denied.
  */
 #define TYPE_KOTL_IOMMU "kotl-ev9-iommu"
 typedef struct KotlDMA {
     IOMMUMemoryRegion iommu;
-    AddressSpace as;
+    AddressSpace as, msi_as;
+    MemoryRegion msi;
     KotlState *machine;
     uint16_t rid;
 } KotlDMA;
 static bool in_ram(KotlState *s, uint64_t a, uint64_t len)
 {
-    return a >= DRAM_BASE && len <= MACHINE(s)->ram_size &&
-           a - DRAM_BASE <= MACHINE(s)->ram_size - len;
+    if (!(a >= DRAM_BASE && len <= MACHINE(s)->ram_size &&
+          a - DRAM_BASE <= MACHINE(s)->ram_size - len)) return false;
+    for (unsigned hart = 0; hart < MACHINE(s)->smp.cpus; hart++) {
+        CPUAlphaState *env = &s->harts[hart].cpu->env;
+        for (unsigned i = EV9_FPMA0; i <= EV9_FPMA15; i++) {
+            if (i == EV9_FPMA0 + 11) continue; /* broad bootstrap RAM */
+            uint64_t d = env->ev9_pr[i], base = d & EV9_PMA_BASE;
+            if ((d & EV9_PMA_VALID) && !(d & (EV9_PMA_K | EV9_PMA_U)) &&
+                a < base + (1ULL << (d & 63)) && a + len > base) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
+static void iommu_fault_irq(KotlState *s)
+{
+    bool level = s->fault_count || s->fq_head != s->fq_tail || s->fq_overflow;
+    wired_irq(s, 4, level);
+}
+static void iommu_fault(KotlDMA *d, uint64_t address, uint64_t flags)
+{
+    KotlState *s = d->machine;
+    s->fault_address = address;
+    s->fault_info = ((uint64_t)d->rid << 16) | flags;
+    s->fault_count++;
+    if (s->fq_size) {
+        if (s->fq_head - s->fq_tail == s->fq_size ||
+            !in_ram(s,s->fq_base,s->fq_size*32)) {
+            s->fq_overflow++;
+        } else {
+            MemTxResult result;
+            uint64_t record[4] = { address, s->fault_info, s->fault_count, 0 };
+            for (unsigned n = 0; n < 4; n++) record[n] = cpu_to_le64(record[n]);
+            result = address_space_write(&address_space_memory,
+                s->fq_base + (s->fq_head & (s->fq_size - 1)) * 32,
+                MEMTXATTRS_UNSPECIFIED, record, sizeof(record));
+            if (result == MEMTX_OK) {
+                smp_wmb();
+                s->fq_head++;
+            } else s->fq_overflow++;
+        }
+    }
+    iommu_fault_irq(s);
+}
+static MemTxResult msi_read(void *opaque, hwaddr offset, uint64_t *value,
+                            unsigned size, MemTxAttrs attrs)
+{
+    KotlDMA *d = opaque;
+    *value = 0;
+    iommu_fault(d, MSI_IOVA + offset, IOMMU_RO | 8);
+    return MEMTX_ERROR;
+}
+static MemTxResult msi_write(void *opaque, hwaddr offset, uint64_t value,
+                             unsigned size, MemTxAttrs attrs)
+{
+    KotlDMA *d = opaque;
+    KotlState *s = d->machine;
+    MemTxResult result;
+    uint64_t context = s->context_base + (uint64_t)d->rid * 32;
+    if (offset || size != 4 || value >= 256 || !(s->iommu_control & 1) ||
+        !in_ram(s, context, 32)) goto fault;
+    uint64_t root = address_space_ldq(&address_space_memory, context,
+                                    MEMTXATTRS_UNSPECIFIED, &result);
+    unsigned selector = (root >> 1) & 3;
+    unsigned shift = selector == 1 ? 12 : selector == 2 ? 13 : 14;
+    uint64_t mask = EV9_PA_MASK & ~((root&8)?4095ULL:((1ULL << shift) - 1));
+    if (result != MEMTX_OK || !(root & 1) || selector == 3 || (root & ~(mask | 15ULL)) || ((root & 8) && selector != 2)) goto fault;
+    uint64_t reserved=address_space_ldq(&address_space_memory,context+24,MEMTXATTRS_UNSPECIFIED,&result);
+    if(result!=MEMTX_OK || reserved)goto fault;
+    uint64_t table = address_space_ldq(&address_space_memory, context + 16,
+                                     MEMTXATTRS_UNSPECIFIED, &result);
+    if (result != MEMTX_OK || !(table & 1) || (table & ~0x0000fffffffff001ULL)) goto fault;
+    table &= ~0xfffULL;
+    if (!in_ram(s, table, 4096)) goto fault;
+    uint64_t remap = address_space_ldq(&address_space_memory, table + value * 8,
+                                      MEMTXATTRS_UNSPECIFIED, &result);
+    unsigned hart = (remap >> 4) & 15, source = (remap >> 16) & 1023;
+    if (result != MEMTX_OK || !(remap & 1) || (remap & ~0x03ff00f1ULL) ||
+        hart >= MACHINE(s)->smp.cpus || source < 64) goto fault;
+    pending(&s->harts[hart], source, true);
+    return MEMTX_OK;
+fault:
+    iommu_fault(d, MSI_IOVA + offset, IOMMU_WO | 8);
+    return MEMTX_ERROR;
+}
+static const MemoryRegionOps msi_doorbell_ops = {
+    .read_with_attrs = msi_read, .write_with_attrs = msi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 8 },
+};
 static IOMMUTLBEntry dma_translate(IOMMUMemoryRegion *mr, hwaddr address, IOMMUAccessFlags flag,
                                    int idx)
 {
@@ -568,54 +682,77 @@ static IOMMUTLBEntry dma_translate(IOMMUMemoryRegion *mr, hwaddr address, IOMMUA
                            .addr_mask = 0x3fff,
                            .perm = IOMMU_NONE};
     MemTxResult result;
-    uint64_t context = s->context_base + (uint64_t)d->rid * 16;
-    if (!(s->iommu_control & 1) || !in_ram(s, context, 16) || (address >> 48)) {
+    uint64_t context = s->context_base + (uint64_t)d->rid * 32;
+    if (!(s->iommu_control & 1) || !in_ram(s, context, 32) || (address >> 48)) {
         goto fault;
     }
     uint64_t root =
         address_space_ldq(&address_space_memory, context, MEMTXATTRS_UNSPECIFIED, &result);
-    if (result != MEMTX_OK || !(root & 1) || (root & ~0x0000ffffffffc001ULL)) {
+    unsigned selector = (root >> 1) & 3;
+    unsigned page_shift = selector == 1 ? 12 : selector == 2 ? 13 : 14;
+    bool legacy = root & 8;
+    uint64_t page_mask = (1ULL << page_shift) - 1;
+    uint64_t address_mask = EV9_PA_MASK & ~page_mask;
+    uint64_t root_address_mask=legacy?EV9_PA_MASK&~4095ULL:address_mask;
+    if (result != MEMTX_OK || !(root & 1) || selector == 3 || (root & ~(root_address_mask | 15ULL)) || (legacy && selector != 2) ||
+        (legacy && address >> 43)) {
         goto fault;
     }
-    uint64_t table = root & 0x0000ffffffffc000ULL;
-    for (int level = 3; level >= 0; level--) {
-        unsigned shift = 14 + level * 11;
-        uint64_t p = table + ((address >> shift) & (level == 3 ? 1 : 2047)) * 8;
-        if (!in_ram(s, p, 8)) {
-            goto fault;
+    uint64_t reserved=address_space_ldq(&address_space_memory,context+24,MEMTXATTRS_UNSPECIFIED,&result);
+    if(result!=MEMTX_OK || reserved)goto fault;
+    if ((address & ~0xfffULL) == MSI_IOVA) {
+        if (flag != IOMMU_WO) goto fault;
+        entry.iova = MSI_IOVA;
+        entry.addr_mask = 4095;
+        entry.target_as = &d->msi_as;
+        entry.translated_addr = 0;
+        entry.perm = IOMMU_WO;
+        return entry;
+    }
+    bool upper = legacy ? (address >> 42) & 1 : (address >> 47) & 1;
+    uint64_t selected = root;
+    if (upper) {
+        selected=address_space_ldq(&address_space_memory,context+8,MEMTXATTRS_UNSPECIFIED,&result);
+        if(result!=MEMTX_OK || (selected&15)!=(root&15))goto fault;
+    }
+    uint64_t root_mask=legacy?EV9_PA_MASK&~4095ULL:address_mask;
+    if(selected&~(root_mask|15ULL))goto fault;
+    entry.iova=address&~page_mask;entry.addr_mask=page_mask;
+    uint64_t table=selected&root_mask;
+    unsigned bits=selector==1?9:selector==2?10:11;
+    unsigned levels=legacy||selector==0?3:4;
+    for(int level=levels-1;level>=0;level--) {
+        unsigned shift=page_shift+level*bits;
+        unsigned width=level==(int)levels-1?(legacy?9:47-shift):bits;
+        uint64_t p=table+((address>>shift)&((1ULL<<width)-1))*8;
+        if(!in_ram(s,p,8))goto fault;
+        uint64_t pte=address_space_ldq(&address_space_memory,p,MEMTXATTRS_UNSPECIFIED,&result);
+        if(result!=MEMTX_OK || !(pte&1))goto fault;
+        if(legacy) {
+            if(pte&0x80)goto fault;
+            table=(pte>>32)<<13;
+            if(table>EV9_PA_MASK || (level && !(pte&PTE_KRE)))goto fault;
+            if(level)continue;
+        } else {
+            if(pte&~(address_mask|0xfffULL|(1ULL<<63)))goto fault;
+            if((pte&4) && !(pte&2))goto fault;
+            table=pte&address_mask;
+            if(!(pte&14)){if(!level)goto fault;continue;}
         }
-        uint64_t pte = address_space_ldq(&address_space_memory, p, MEMTXATTRS_UNSPECIFIED, &result);
-        if (result != MEMTX_OK || !(pte & 1) || (pte & ~0x0000ffffffffc3ffULL)) {
-            goto fault;
-        }
-        table = pte & 0x0000ffffffffc000ULL;
-        if (pte & 14) {
-            if (level == 3 || (table & ((1ULL << shift) - 1))) {
-                goto fault;
-            }
-            IOMMUAccessFlags perm = ((pte & 2) ? IOMMU_RO : 0) | ((pte & 4) ? IOMMU_WO : 0);
-            uint64_t physical = table | (address & ((1ULL << shift) - 1));
-            if ((perm & flag) != flag || !in_ram(s, physical & ~0x3fffULL, 0x4000)) {
-                goto fault;
-            }
-            uint64_t updated = pte | 32 | ((flag & IOMMU_WO) ? 64 : 0);
-            if (updated != pte) {
-                address_space_stq(&address_space_memory, p, updated, MEMTXATTRS_UNSPECIFIED,
-                                  &result);
-                if (result != MEMTX_OK) {
-                    goto fault;
-                }
-            }
-            entry.translated_addr = physical & ~0x3fffULL;
-            entry.perm = perm;
-            return entry;
-        }
+        if(table&((1ULL<<shift)-1))goto fault;
+        IOMMUAccessFlags perm=((pte&2)?IOMMU_RO:0)|((pte&4)?IOMMU_WO:0);
+        if(legacy)perm=((pte&PTE_KRE)&&!(pte&PTE_FOR)?IOMMU_RO:0)|
+                       ((pte&PTE_KWE)&&!(pte&PTE_FOW)?IOMMU_WO:0);
+        uint64_t physical=table|(address&((1ULL<<shift)-1));
+        if((perm&flag)!=flag || !in_ram(s,physical&~page_mask,page_mask+1))goto fault;
+        uint64_t updated=legacy?pte:pte|64|((flag&IOMMU_WO)?128:0);
+        if(updated!=pte && !ev9_update_pte(&s->harts[0].cpu->env,p,pte,updated))goto fault;
+        entry.translated_addr=physical&~page_mask;
+        entry.perm=perm;
+        return entry;
     }
 fault:
-    s->fault_address = address;
-    s->fault_info = ((uint64_t)d->rid << 16) | flag;
-    s->fault_count++;
-    pending(&s->harts[0], 4, true);
+    iommu_fault(d, address, flag);
     return entry;
 }
 static AddressSpace *dma_address_space(PCIBus *bus, void *opaque, int devfn)
@@ -631,6 +768,8 @@ static AddressSpace *dma_address_space(PCIBus *bus, void *opaque, int devfn)
         d->machine = s;
         d->rid = rid;
         address_space_init(&d->as, MEMORY_REGION(&d->iommu), "kotl-dma");
+        memory_region_init_io(&d->msi, OBJECT(s), &msi_doorbell_ops, d, "kotl-remapped-msi", 4096);
+        address_space_init(&d->msi_as, &d->msi, "kotl-remapped-msi");
         g_hash_table_insert(s->dma_spaces, key, d);
     }
     return &d->as;
@@ -650,6 +789,43 @@ static void iommu_invalidate(KotlState *s)
         memory_region_notify_iommu(&d->iommu, 0, event);
     }
 }
+static void pma_changed(void *opaque)
+{
+    iommu_invalidate(opaque);
+}
+static bool queue_valid(KotlState *s, uint64_t base, uint64_t count)
+{
+    return !(base & 31) && count >= 2 && count <= 4096 &&
+           is_power_of_2(count) && in_ram(s, base, count * 32);
+}
+static void process_invalidations(KotlState *s)
+{
+    while (s->iq_head != s->iq_tail) {
+        uint64_t command[4];
+        if (!in_ram(s,s->iq_base,s->iq_size*32)) { s->iq_status=3; return; }
+        MemTxResult result = address_space_read(&address_space_memory,
+            s->iq_base + (s->iq_head & (s->iq_size - 1)) * 32,
+            MEMTXATTRS_UNSPECIFIED, command, sizeof(command));
+        if (result != MEMTX_OK) { s->iq_status = 3; return; }
+        for (unsigned i = 0; i < 4; i++) command[i] = le64_to_cpu(command[i]);
+        unsigned op = command[0] & 255, rid = command[0] >> 16;
+        if (command[1] || command[2] ||
+            (command[0] & ~0xffff00ffULL) || op < 1 || op > 3 ||
+            (op != 2 && rid)) { s->iq_status = 2; return; }
+        if (op == 1) iommu_invalidate(s);
+        if (op == 2) {
+            KotlDMA *d = g_hash_table_lookup(s->dma_spaces, GUINT_TO_POINTER(rid + 1));
+            if (d) {
+                IOMMUTLBEvent event = { .type = IOMMU_NOTIFIER_UNMAP,
+                    .entry = { .addr_mask = UINT64_MAX, .perm = IOMMU_NONE } };
+                memory_region_notify_iommu(&d->iommu, 0, event);
+            }
+        }
+        s->iq_head++;
+        s->iq_completed = command[3];
+    }
+    s->iq_status = 0;
+}
 static uint64_t iommu_read(void *opaque, hwaddr a, unsigned size)
 {
     KotlState *s = opaque;
@@ -662,8 +838,19 @@ static uint64_t iommu_read(void *opaque, hwaddr a, unsigned size)
         return s->fault_count;
     case 0x20:
         return s->fault_address;
-    case 0x28:
-        return s->fault_info;
+    case 0x28: return s->fault_info;
+    case 0x30: return s->fq_base;
+    case 0x38: return s->fq_size;
+    case 0x40: return s->fq_head;
+    case 0x48: return s->fq_tail;
+    case 0x50: return s->fq_overflow;
+    case 0x60: return s->iq_base;
+    case 0x68: return s->iq_size;
+    case 0x70: return s->iq_head;
+    case 0x78: return s->iq_tail;
+    case 0x80: return s->iq_status;
+    case 0x88: return s->iq_completed;
+    case 0x90: return 7; /* queues and interrupt remapping */
     default:
         return 0;
     }
@@ -685,7 +872,39 @@ static void iommu_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
         break;
     case 0x18:
         s->fault_count = 0;
-        pending(&s->harts[0], 4, false);
+        iommu_fault_irq(s);
+        break;
+    case 0x30:
+        if (!s->fq_size && !(v & 31) && in_ram(s, v, 64)) s->fq_base = v;
+        break;
+    case 0x38:
+        if (!v) s->fq_size = s->fq_head = s->fq_tail = 0;
+        else if (!s->fq_size && queue_valid(s, s->fq_base, v)) s->fq_size = v;
+        iommu_fault_irq(s);
+        break;
+    case 0x48:
+        if (v >= s->fq_tail && v <= s->fq_head) s->fq_tail = v;
+        iommu_fault_irq(s);
+        break;
+    case 0x50:
+        if (!v) s->fq_overflow = 0;
+        iommu_fault_irq(s);
+        break;
+    case 0x60:
+        if (!s->iq_size && !(v & 31) && in_ram(s, v, 64)) s->iq_base = v;
+        break;
+    case 0x68:
+        if (!v) s->iq_size = s->iq_head = s->iq_tail = s->iq_status = s->iq_completed = 0;
+        else if (!s->iq_size && queue_valid(s, s->iq_base, v)) s->iq_size = v;
+        else s->iq_status = 1;
+        break;
+    case 0x78:
+        if (!s->iq_size || v < s->iq_tail || v - s->iq_head > s->iq_size) {
+            s->iq_status = 4;
+        } else {
+            s->iq_tail = v;
+            process_invalidations(s);
+        }
         break;
     }
 }
@@ -721,7 +940,10 @@ static void build_fdt(KotlState *s)
     void *fdt = ms->fdt;
     qemu_fdt_setprop_cell(fdt, "/", "#address-cells", 2);
     qemu_fdt_setprop_cell(fdt, "/", "#size-cells", 2);
-    qemu_fdt_setprop_string(fdt, "/", "compatible", "kotl,ev9-qemu-draft01");
+    qemu_fdt_setprop_string(fdt, "/", "compatible", "kotl,ev9-qemu-draft02");
+    qemu_fdt_setprop_string(fdt,"/","kotl,part",s->part?s->part:"21564");
+    qemu_fdt_setprop_string(fdt,"/","kotl,boot-model-request",s->model?s->model:"pal");
+    qemu_fdt_setprop_string(fdt,"/","kotl,architecture-revision","2026-11-28");
     qemu_fdt_setprop_string(fdt, "/", "model", "Kotl EV9 experimental reference machine");
     qemu_fdt_add_subnode(fdt, "/chosen");
     qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", "/soc/serial@10000000:115200n8");
@@ -742,9 +964,21 @@ static void build_fdt(KotlState *s)
         g_autofree char *cpu = g_strdup_printf("/cpus/cpu@%x", i);
         qemu_fdt_add_subnode(fdt, cpu);
         qemu_fdt_setprop_string(fdt, cpu, "device_type", "cpu");
-        qemu_fdt_setprop_string(fdt, cpu, "compatible", "kotl,ev9-draft01");
-        qemu_fdt_setprop_string(fdt, cpu, "kotl,isa", "alpha64+bwx+mvi+fix+cix+kotl-amo-draft01");
-        qemu_fdt_setprop_cells(fdt, cpu, "kotl,native-mmu", 48, 48, 16384, 4);
+        qemu_fdt_setprop_string(fdt, cpu, "compatible", "kotl,ev9-draft02");
+        qemu_fdt_setprop_string(fdt, cpu, "kotl,isa", "alpha64+bwx+mvi+fix+cix+kotl-amo+kotl-bitm+kotl-pal-ppi1");
+        qemu_fdt_setprop_cells(fdt, cpu, "kotl,native-mmu", 48, 44, 16384, 3);
+        qemu_fdt_setprop_cells(fdt,cpu,"kotl,mmu-granules",4096,8192,16384);
+        qemu_fdt_setprop_cells(fdt,cpu,"kotl,native-table-levels",4,4,3);
+        qemu_fdt_setprop_cells(fdt,cpu,"kotl,legacy-mmu",43,44,8192,3);
+        qemu_fdt_setprop_cells(fdt,cpu,"kotl,pal-ppi",1,0);
+        qemu_fdt_setprop_cell(fdt,cpu,"kotl,part-id",s->harts[i].cpu->env.ev9_part);
+        g_autofree char *intc=g_strdup_printf("%s/interrupt-controller",cpu);
+        qemu_fdt_add_subnode(fdt,intc);
+        qemu_fdt_setprop_string(fdt,intc,"compatible","kotl,ev9-local-intc");
+        qemu_fdt_setprop(fdt,intc,"interrupt-controller",NULL,0);
+        qemu_fdt_setprop_cell(fdt,intc,"#interrupt-cells",1);
+        qemu_fdt_setprop_cell(fdt,intc,"#address-cells",0);
+        qemu_fdt_setprop_cell(fdt,intc,"phandle",0x200+i);
         qemu_fdt_setprop_cell(fdt, cpu, "reg", i);
         qemu_fdt_setprop_cell(fdt, cpu, "phandle", 0x100 + i);
         qemu_fdt_setprop_string(fdt, cpu, "status", "okay");
@@ -780,8 +1014,14 @@ static void build_fdt(KotlState *s)
     qemu_fdt_setprop_cell(fdt, "/soc/interrupt-controller@3000000", "phandle", 1);
     fdt_reg(fdt, "/soc/timer@4000000", TIMER_BASE, 16 * MiB, "kotl,ktimer-draft01");
     qemu_fdt_setprop_cell(fdt, "/soc/timer@4000000", "clock-frequency", EV9_TIMER_HZ);
-    qemu_fdt_setprop_cells(fdt, "/soc/timer@4000000", "interrupts", 2, 4);
-    qemu_fdt_setprop_cell(fdt, "/soc/timer@4000000", "interrupt-parent", 1);
+    uint32_t local_timer[MAX_HARTS*2],local_ipi[MAX_HARTS*2],external[MAX_HARTS*2];
+    for(unsigned i=0;i<ms->smp.cpus;i++) {
+        local_timer[i*2]=local_ipi[i*2]=external[i*2]=cpu_to_be32(0x200+i);
+        local_timer[i*2+1]=cpu_to_be32(1);local_ipi[i*2+1]=0;external[i*2+1]=cpu_to_be32(2);
+    }
+    qemu_fdt_setprop(fdt,"/soc/timer@4000000","interrupts-extended",local_timer,ms->smp.cpus*8);
+    qemu_fdt_setprop(fdt,"/soc/timer@4000000","kotl,ipi-interrupts-extended",local_ipi,ms->smp.cpus*8);
+    qemu_fdt_setprop(fdt,"/soc/interrupt-controller@3000000","interrupts-extended",external,ms->smp.cpus*8);
     for (unsigned i = 0; i < 4; i++) {
         g_autofree char *name = g_strdup_printf("/soc/serial@%" PRIx64, UART_BASE + i * 0x10000);
         fdt_reg(fdt, name, UART_BASE + i * 0x10000, 0x10000, "ns16550a");
@@ -792,6 +1032,11 @@ static void build_fdt(KotlState *s)
     fdt_reg(fdt, "/soc/iommu@30000000", IOMMU_BASE, 16 * MiB, "kotl,iommu-draft01");
     qemu_fdt_setprop_cell(fdt, "/soc/iommu@30000000", "#iommu-cells", 1);
     qemu_fdt_setprop_cell(fdt, "/soc/iommu@30000000", "phandle", 2);
+    qemu_fdt_setprop(fdt, "/soc/iommu@30000000", "msi-controller", NULL, 0);
+    qemu_fdt_setprop_cell(fdt, "/soc/iommu@30000000", "#msi-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/soc/iommu@30000000", "interrupt-parent", 1);
+    qemu_fdt_setprop_cells(fdt, "/soc/iommu@30000000", "interrupts", 4, 4);
+    qemu_fdt_setprop_cell(fdt, "/soc/iommu@30000000", "kotl,context-stride", 32);
     fdt_reg(fdt, "/soc/pcie@40000000", ECAM_BASE, 256 * MiB, "pci-host-ecam-generic");
     const char *pci = "/soc/pcie@40000000";
     qemu_fdt_setprop_string(fdt, pci, "device_type", "pci");
@@ -801,6 +1046,10 @@ static void build_fdt(KotlState *s)
     qemu_fdt_setprop_cells(fdt, pci, "bus-range", 0, 255);
     qemu_fdt_setprop(fdt, pci, "dma-coherent", NULL, 0);
     qemu_fdt_setprop_cells(fdt, pci, "iommu-map", 0, 2, 0, 65536);
+    qemu_fdt_setprop_cells(fdt, pci, "msi-map", 0, 2, 0, 65536);
+    qemu_fdt_setprop_cell(fdt, pci, "msi-map-mask", 0xffff);
+    qemu_fdt_setprop_cells(fdt, pci, "kotl,msi-doorbell", 0, MSI_IOVA, 4096);
+    qemu_fdt_setprop_string(fdt, pci, "kotl,interrupt-remapping", "requester-context-v2");
     qemu_fdt_setprop_sized_cells(fdt, pci, "ranges", 1, 0x01000000, 2, 0, 2, PIO_BASE, 2, 65536, 1,
                                  0x02000000, 2, MMIO32_BASE, 2, MMIO32_BASE, 2, 2 * GiB, 1,
                                  0x03000000, 2, MMIO64_BASE, 2, MMIO64_BASE, 2, 1 * TiB);
@@ -826,6 +1075,17 @@ static void build_fdt(KotlState *s)
     qemu_fdt_add_subnode(fdt, "/reserved-memory/firmware-dtb@1100000");
     qemu_fdt_setprop_sized_cells(fdt, "/reserved-memory/firmware-dtb@1100000", "reg", 2, DTB_BASE,
                                  2, MiB);
+    if(s->pal_image) {
+        const char *node="/reserved-memory/pal-test@100000000";
+        qemu_fdt_add_subnode(fdt,node);
+        qemu_fdt_setprop_sized_cells(fdt,node,"reg",2,DRAM_BASE,2,s->pal_reserve);
+        qemu_fdt_setprop(fdt,node,"no-map",NULL,0);
+        qemu_fdt_add_subnode(fdt,"/firmware");
+        qemu_fdt_add_subnode(fdt,"/firmware/kotl-pal");
+        qemu_fdt_setprop_string(fdt,"/firmware/kotl-pal","policy","permissive-test");
+        qemu_fdt_setprop_string(fdt,"/firmware/kotl-pal","model",s->model?s->model:"pal");
+        qemu_fdt_setprop_sized_cells(fdt,"/firmware/kotl-pal","reg",2,s->pal_base,2,s->pal_size);
+    }
     fdt_pack(fdt);
     rom_add_blob_fixed("kotl-ev9.dtb", fdt, fdt_totalsize(fdt), DTB_BASE);
 }
@@ -845,6 +1105,8 @@ static void reset_machine(void *opaque)
         s->priorities[i] = i ? 1 : 0;
     }
     s->iommu_control = s->context_base = s->fault_address = s->fault_info = s->fault_count = 0;
+    s->fq_base = s->fq_size = s->fq_head = s->fq_tail = s->fq_overflow = 0;
+    s->iq_base = s->iq_size = s->iq_head = s->iq_tail = s->iq_status = s->iq_completed = 0;
     iommu_invalidate(s);
     for (unsigned i = 0; i < MACHINE(s)->smp.cpus; i++) {
         KotlHart *h = &s->harts[i];
@@ -855,12 +1117,23 @@ static void reset_machine(void *opaque)
         h->compare = UINT64_MAX;
         h->started = i == 0;
         ev9_reset_cpu(h->cpu, s->entry, DTB_BASE);
+        ev9_init_pma(h->cpu, MACHINE(s)->ram_size);
+        reset_pal_test_pma(s,h->cpu);
+        cpu_reset_interrupt(CPU(h->cpu), CPU_INTERRUPT_TIMER | CPU_INTERRUPT_SMP);
         update(h);
     }
 }
 static void machine_init(MachineState *machine)
 {
     KotlState *s = KOTL_MACHINE(machine);
+    unsigned part=!s->part||!strcmp(s->part,"21564")?2:!strcmp(s->part,"z1-lite")?1:3;
+    unsigned max_cores=part==3?16:4;
+    if(machine->smp.cores>max_cores || (part!=1 && machine->smp.threads!=1) ||
+       machine->smp.threads>2 || machine->smp.sockets!=1) {
+        error_report("Kotl part topology exceeds its core/SMT/socket limits");exit(1);
+    }
+    s->topology_locked=true;
+    msi_nonbroken=true;
     if (machine->ram_size < 64 * MiB || machine->ram_size > 128 * GiB) {
         error_report("kotl-ev9 RAM must be 64 MiB through 128 GiB");
         exit(1);
@@ -870,6 +1143,10 @@ static void machine_init(MachineState *machine)
         h->machine = s;
         h->id = i;
         h->cpu = ALPHA_CPU(cpu_create(machine->cpu_type));
+        h->cpu->env.ev9_part = part;
+        h->cpu->env.ev9_pma_changed = pma_changed;
+        h->cpu->env.ev9_pma_opaque = s;
+        h->cpu->env.ev9_threads = machine->smp.threads;
         if (!h->cpu->env.ev9) {
             error_report("kotl-ev9 requires the experimental ev9 CPU");
             exit(1);
@@ -965,6 +1242,7 @@ static void machine_init(MachineState *machine)
         }
         g_clear_error(&error);
     }
+    load_pal_test_image(s,machine);
     build_fdt(s);
     qemu_register_reset(reset_machine, s);
     qemu_input_handler_activate(qemu_input_handler_register(NULL, &firmware_keyboard));
@@ -1010,17 +1288,54 @@ static void set_variables_file(Object *object, const char *value, Error **errp)
     g_free(s->variables_file);
     s->variables_file = value && value[0] ? g_strdup(value) : NULL;
 }
+static char *get_part(Object *obj, Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);return g_strdup(s->part?s->part:"21564");
+}
+static void set_part(Object *obj,const char *value,Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);
+    if(s->topology_locked || (strcmp(value,"21564")&&strcmp(value,"z1")&&strcmp(value,"z1-lite"))) {
+        error_setg(errp,"part must be boot-selected: 21564, z1 or z1-lite");return;
+    }
+    g_free(s->part);s->part=g_strdup(value);
+}
+static char *get_model(Object *obj, Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);return g_strdup(s->model?s->model:"pal");
+}
+static void set_model(Object *obj,const char *value,Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);
+    if(s->topology_locked || (strcmp(value,"pal")&&strcmp(value,"full-pal"))) {
+        error_setg(errp,"model must be boot-selected: pal or full-pal");return;
+    }
+    g_free(s->model);s->model=g_strdup(value);
+}
+static char *get_pal_image(Object *obj,Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);return g_strdup(s->pal_image?s->pal_image:"");
+}
+static void set_pal_image(Object *obj,const char *value,Error **errp)
+{
+    KotlState *s=KOTL_MACHINE(obj);
+    if(s->topology_locked){error_setg(errp,"PAL test image is fixed at machine creation");return;}
+    g_free(s->pal_image);s->pal_image=g_strdup(value);
+}
 static void machine_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
     mc->desc = "Kotl EV9 experimental native Alpha reference platform (draft 0.1)";
     mc->init = machine_init;
+    object_class_property_add_str(klass,"part",get_part,set_part);
+    object_class_property_add_str(klass,"model",get_model,set_model);
+    object_class_property_add_str(klass,"pal-image",get_pal_image,set_pal_image);
     mc->default_cpu_type = ALPHA_CPU_TYPE_NAME("ev9");
     mc->default_ram_size = 512 * MiB;
     mc->default_ram_id = "kotl.dram";
     mc->min_cpus = 1;
     mc->max_cpus = MAX_HARTS;
-    mc->default_cpus = 1;
+    mc->default_cpus = 4;
     mc->no_cdrom = true;
     mc->no_floppy = true;
     mc->no_parallel = true;
