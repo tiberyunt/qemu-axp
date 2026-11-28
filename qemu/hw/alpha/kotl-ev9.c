@@ -82,6 +82,9 @@ struct KotlState {
     uint64_t settings_status;
     uint32_t keys[64];
     unsigned key_head, key_tail;
+    QemuInputHandlerState *keyboard_handler;
+    uint8_t scancodes[256];
+    unsigned scan_head, scan_tail;
     bool shift_left, shift_right;
     MemoryRegion flash, sram, sys, kaia, ktimer, iommu_regs;
     MemoryRegion ecam, mmio32, mmio64;
@@ -149,6 +152,17 @@ static void firmware_key(DeviceState *dev, QemuConsole *src, InputEvent *event)
     KotlState *s = KOTL_MACHINE(qdev_get_machine());
     InputKeyEvent *key = event->u.key.data;
     int code = qemu_input_key_value_to_qcode(key->key);
+    /* OS keyboard transport: complete AT set-1 sequences, including releases
+     * and modifiers. The existing text mailbox remains available to UEFI. */
+    int scan[3];
+    int count = qemu_input_key_value_to_scancode(key->key, key->down, scan);
+    unsigned free = (s->scan_head + 255 - s->scan_tail) % 256;
+    if (count > 0 && count <= free && (scan[count - 1] & 0x7f)) {
+        for (int i = 0; i < count; i++) {
+            s->scancodes[s->scan_tail] = scan[i];
+            s->scan_tail = (s->scan_tail + 1) % 256;
+        }
+    }
     if (code == Q_KEY_CODE_SHIFT) {
         s->shift_left = key->down;
         return;
@@ -296,6 +310,17 @@ static uint64_t sys_read(void *opaque, hwaddr a, unsigned size)
     if (a == 0x2000) {
         return (s->key_tail + 64 - s->key_head) % 64;
     }
+    if (a == 0x2010 && size == 8) {
+        return (s->scan_tail + 256 - s->scan_head) % 256;
+    }
+    if (a == 0x2018 && size == 8) {
+        if (s->scan_head == s->scan_tail) {
+            return 0;
+        }
+        uint8_t scan = s->scancodes[s->scan_head];
+        s->scan_head = (s->scan_head + 1) % 256;
+        return (1ULL << 63) | scan;
+    }
     if (a == 0x2008) {
         if (s->key_head == s->key_tail) {
             return 0;
@@ -330,6 +355,20 @@ static uint64_t sys_read(void *opaque, hwaddr a, unsigned size)
 static void sys_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
     KotlState *s = opaque;
+    if (a == 0x2020 && size == 8 && v <= 1 && s->keyboard_handler) {
+        if (v) {
+            qemu_input_handler_deactivate(s->keyboard_handler);
+        } else {
+            qemu_input_handler_activate(s->keyboard_handler);
+        }
+        return;
+    }
+    if (a == 0x6010 && size == 8) {
+        if (current_cpu && cpu_env(current_cpu)->ev9_level == 3) {
+            cpu_env(current_cpu)->pcc_ofs = (uint32_t)v;
+        }
+        return;
+    }
     if(a==0x6000 && size==8) {
         if(!current_cpu || cpu_env(current_cpu)->ev9_level!=3)return;
         if(v==1)tlb_flush_all_cpus_synced(current_cpu);
@@ -946,6 +985,8 @@ static void build_fdt(KotlState *s)
     qemu_fdt_setprop_string(fdt,"/","kotl,architecture-revision","2026-11-28");
     qemu_fdt_setprop_string(fdt, "/", "model", "Kotl EV9 experimental reference machine");
     qemu_fdt_add_subnode(fdt, "/chosen");
+    uint8_t rng_seed[32] = {0};
+    qemu_fdt_setprop(fdt, "/chosen", "rng-seed", rng_seed, sizeof(rng_seed));
     qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", "/soc/serial@10000000:115200n8");
     if (s->firmware_args || ms->kernel_cmdline) {
         qemu_fdt_setprop_string(fdt, "/chosen", "bootargs",
@@ -972,6 +1013,8 @@ static void build_fdt(KotlState *s)
         qemu_fdt_setprop_cells(fdt,cpu,"kotl,legacy-mmu",43,44,8192,3);
         qemu_fdt_setprop_cells(fdt,cpu,"kotl,pal-ppi",1,0);
         qemu_fdt_setprop_cell(fdt,cpu,"kotl,part-id",s->harts[i].cpu->env.ev9_part);
+        qemu_fdt_setprop_cell(fdt,cpu,"clock-frequency",
+                             s->harts[i].cpu->env.ev9_part == 1 ? 100000000 : 2500000000U);
         g_autofree char *intc=g_strdup_printf("%s/interrupt-controller",cpu);
         qemu_fdt_add_subnode(fdt,intc);
         qemu_fdt_setprop_string(fdt,intc,"compatible","kotl,ev9-local-intc");
@@ -1005,6 +1048,7 @@ static void build_fdt(KotlState *s)
     fdt_reg(fdt, "/soc/sram@1000000", SRAM_BASE, SRAM_SIZE, "mmio-sram");
     fdt_reg(fdt, "/soc/system-controller@2000000", SYS_BASE, 16 * MiB, "kotl,syscon-draft01");
     qemu_fdt_setprop_cell(fdt, "/soc/system-controller@2000000", "kotl,keyboard-mailbox", 0x2000);
+    qemu_fdt_setprop_cell(fdt, "/soc/system-controller@2000000", "kotl,keyboard-scancodes", 0x2010);
     qemu_fdt_setprop_cell(fdt, "/soc/system-controller@2000000", "kotl,settings-store", 0x3000);
     qemu_fdt_setprop_cell(fdt, "/soc/system-controller@2000000", "kotl,variable-store", 0x4000);
     fdt_reg(fdt, "/soc/interrupt-controller@3000000", KAIA_BASE, 16 * MiB, "kotl,kaia-draft01");
@@ -1088,6 +1132,8 @@ static void build_fdt(KotlState *s)
     }
     fdt_pack(fdt);
     rom_add_blob_fixed("kotl-ev9.dtb", fdt, fdt_totalsize(fdt), DTB_BASE);
+    qemu_register_reset_nosnapshotload(qemu_fdt_randomize_seeds,
+        rom_ptr_for_as(&address_space_memory, DTB_BASE, fdt_totalsize(fdt)));
 }
 static void reset_machine(void *opaque)
 {
@@ -1097,6 +1143,8 @@ static void reset_machine(void *opaque)
     s->settings_status = 0;
     memset(s->settings_staging, 0, sizeof(s->settings_staging));
     s->key_head = s->key_tail = 0;
+    s->scan_head = s->scan_tail = 0;
+    if (s->keyboard_handler) qemu_input_handler_activate(s->keyboard_handler);
     s->shift_left = s->shift_right = false;
     memset(s->levels, 0, sizeof(s->levels));
     memset(s->routes, 0, sizeof(s->routes));
@@ -1245,7 +1293,8 @@ static void machine_init(MachineState *machine)
     load_pal_test_image(s,machine);
     build_fdt(s);
     qemu_register_reset(reset_machine, s);
-    qemu_input_handler_activate(qemu_input_handler_register(NULL, &firmware_keyboard));
+    s->keyboard_handler = qemu_input_handler_register(NULL, &firmware_keyboard);
+    qemu_input_handler_activate(s->keyboard_handler);
     error_setg(&s->migration_blocker,
                "kotl-ev9 draft device and native CPU state is not migration compatible");
     migrate_add_blocker(&s->migration_blocker, &error_fatal);

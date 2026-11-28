@@ -105,6 +105,7 @@ void ev9_reset_cpu(AlphaCPU *cpu, uint64_t entry, uint64_t dtb)
     env->ir[17] = dtb;
     env->lock_addr = -1;
     env->unique = 0;
+    env->pcc_ofs = 0;
     env->error_code = 0;
     cs->exception_index = -1;
     cpu_alpha_store_fpcr(env, 0);
